@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-图像处理器 - 封装深度学习模型的预测功能
+图像处理器 - 封装深度学习模型的预测功能和身份识别
 """
 
 import os
@@ -12,8 +12,10 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Dict, List, Tuple, Optional, Any
 
-# 添加项目根目录到路径
 sys.path.append(str(Path(__file__).parent.parent))
+
+BASE_DIR = Path(__file__).parent.parent
+
 
 try:
     from scripts.predict_final import PalmLinePredictor
@@ -28,33 +30,276 @@ class ProcessResult:
     """处理结果"""
     success: bool
     overlay_image: Optional[np.ndarray] = None
-    confidences: Optional[Dict[str, float]] = None
-    processing_time: float = 0.0
-    error_message: Optional[str] = None
-    suggestions: List[str] = None
-    image_size: Optional[Tuple[int, int]] = None
     lines_data: Optional[List[Dict]] = None
+    confidences: Optional[Dict] = None
+    subject_id: Optional[str] = None
+    payment_info: Optional[Dict] = None
+    error_message: Optional[str] = None
+    result_data: Optional[Dict] = None
+
+
+class PalmIdentityRecognizer:
+    """掌纹身份识别器"""
+
+    def __init__(self, database_path = None, features_file = None):
+        if database_path is None:
+            database_path = BASE_DIR / "PLSU" / "img"
+        if features_file is None:
+            features_file = BASE_DIR / "data" / "palm_features.pkl"
+        self.database_path = Path(database_path) if not isinstance(database_path, Path) else database_path
+        self.features_file = Path(features_file) if not isinstance(features_file, Path) else features_file
+        self.database_features = {}
+        self.features_data = []
+        self.database_loaded = False
+        
+    def load_database(self):
+        """加载数据库中的掌纹特征"""
+        if self.features_file.exists():
+            print(f"加载预处理特征文件: {self.features_file}")
+            try:
+                import pickle
+                with open(self.features_file, 'rb') as f:
+                    data = pickle.load(f)
+                
+                self.features_data = data.get('features', [])
+                self.database_features = data.get('subjects', {})
+                self.database_loaded = True
+                
+                print(f"预处理特征加载完成: {len(self.features_data)} 个特征, {len(self.database_features)} 个测试者")
+                return True
+            except Exception as e:
+                print(f"加载预处理特征失败: {e}")
+        
+        print(f"预处理特征文件不存在，将从头加载图片...")
+        return self.load_database_from_images()
     
-    def __post_init__(self):
-        if self.suggestions is None:
-            self.suggestions = []
+    def load_database_from_images(self):
+        """从图片加载数据库（备用方法）"""
+        if not self.database_path.exists():
+            print(f"警告: 数据库路径不存在: {self.database_path}")
+            return False
+        
+        image_extensions = {'.jpg', '.jpeg', '.png', '.bmp'}
+        image_files = []
+        
+        for ext in image_extensions:
+            image_files.extend(list(self.database_path.glob(f'*{ext}')))
+            image_files.extend(list(self.database_path.glob(f'*{ext.upper()}')))
+        
+        if not image_files:
+            print(f"警告: 数据库中没有找到图片文件")
+            return False
+        
+        print(f"加载数据库: 找到 {len(image_files)} 张图片")
+        
+        for img_path in image_files:
+            subject_id = self.extract_subject_id(img_path.name)
+            if subject_id:
+                if subject_id not in self.database_features:
+                    self.database_features[subject_id] = []
+                self.database_features[subject_id].append(str(img_path))
+        
+        self.database_loaded = True
+        print(f"数据库加载完成: {len(self.database_features)} 个测试者")
+        return True
+    
+    def extract_subject_id(self, filename):
+        """从文件名提取测试者编号"""
+        name = Path(filename).stem
+        
+        import re
+        patterns = [
+            r'^(\d+)',
+            r'^([A-Za-z]+\d+)',
+            r'^([A-Za-z]+_\d+)',
+            r'^([A-Za-z]+\d+_\d+)',
+        ]
+        
+        for pattern in patterns:
+            match = re.match(pattern, name)
+            if match:
+                return match.group(1)
+        
+        return name
+
+    def _get_mask_area(self, image_path, predictor):
+        """获取图片的 mask 非零像素数量"""
+        try:
+            results = predictor.predict_single_image(image_path)
+            pred_mask = results.get('full_prediction')
+            if pred_mask is not None:
+                return int(np.count_nonzero(pred_mask))
+            return 0
+        except Exception as e:
+            print(f"获取mask面积失败: {e}")
+            return 0
+
+    def identify(self, query_image_path, predictor):
+        """识别掌纹身份"""
+        if not self.database_loaded:
+            self.load_database()
+
+        if not self.database_features:
+            return "未知", 0.0
+
+        query_features = self.extract_features(query_image_path, predictor)
+        if query_features is None:
+            return "未知", 0.0
+
+        # 获取查询图片的 mask 面积
+        query_mask_area = self._get_mask_area(query_image_path, predictor)
+
+        if self.features_data:
+            return self._identify_from_precomputed(query_features, query_mask_area, query_image_path, predictor)
+        else:
+            return self._identify_from_images(query_features, predictor)
+    
+    def _identify_from_precomputed(self, query_features, query_mask_area=None, query_image_path=None, predictor=None):
+        """使用预处理特征进行快速匹配"""
+        best_match = "未知"
+        best_score = 0.0
+        best_db_image_path = ''
+
+        for feature_entry in self.features_data:
+            db_features = np.array(feature_entry['features'])
+
+            if query_features.shape != db_features.shape:
+                continue
+
+            score = self._compute_similarity(query_features, db_features)
+
+            if score > best_score:
+                best_score = score
+                best_match = feature_entry['subject_id']
+                best_db_image_path = feature_entry.get('image_path', '')
+
+        # 找到最佳匹配后，检查面积差异
+        if query_mask_area is not None and query_mask_area > 0 and best_db_image_path and predictor is not None:
+            db_mask_area = self._get_mask_area(best_db_image_path, predictor)
+            if db_mask_area > 0:
+                area_ratio = query_mask_area / db_mask_area
+                # 如果面积差异超过1.3倍或小于0.77倍，大幅降低置信度
+                if area_ratio < 0.77 or area_ratio > 1.3:
+                    best_score = best_score * 0.1
+
+        if best_score < 0.9:
+            return "未知", best_score
+        
+        return best_match, best_score
+    
+    def _identify_from_images(self, query_features, predictor):
+        """从图片进行匹配（备用方法）"""
+        best_match = "未知"
+        best_score = 0.0
+        
+        for subject_id, image_paths in self.database_features.items():
+            max_score_for_subject = 0.0
+            
+            for img_path in image_paths:
+                score = self.compare_features(query_features, img_path, predictor)
+                max_score_for_subject = max(max_score_for_subject, score)
+            
+            if max_score_for_subject > best_score:
+                best_score = max_score_for_subject
+                best_match = subject_id
+        
+        if best_score < 0.85:
+            return "未知", best_score
+        
+        return best_match, best_score
+    
+    def _compute_similarity(self, features1, features2):
+        """计算两个特征向量的相似度"""
+        dot_product = np.dot(features1, features2)
+        norm1 = np.linalg.norm(features1)
+        norm2 = np.linalg.norm(features2)
+        
+        if norm1 == 0 or norm2 == 0:
+            return 0.0
+        
+        similarity = dot_product / (norm1 * norm2)
+        return max(0, min(1, (similarity + 1) / 2))
+    
+    def extract_features(self, image_path, predictor):
+        """提取掌纹特征"""
+        try:
+            results = predictor.predict_single_image(image_path)
+            pred_mask = results.get('full_prediction')
+            
+            if pred_mask is None:
+                return None
+            
+            features = self.compute_mask_features(pred_mask)
+            return features
+            
+        except Exception as e:
+            print(f"提取特征失败: {e}")
+            return None
+    
+    def compute_mask_features(self, mask):
+        """计算掩码特征向量"""
+        resized_mask = cv2.resize(mask, (128, 128))
+        
+        normalized = resized_mask.astype(np.float32) / 255.0
+        
+        features = []
+        
+        hist = cv2.calcHist([normalized.astype(np.uint8)], [0], None, [16], [0, 256])
+        features.extend(hist.flatten())
+        
+        moments = cv2.moments(normalized)
+        for key in ['m00', 'm10', 'm01', 'm20', 'm11', 'm02']:
+            features.append(moments.get(key, 0))
+        
+        hu_moments = cv2.HuMoments(moments)
+        features.extend(hu_moments.flatten()[:5])
+        
+        contours, _ = cv2.findContours(normalized.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            largest_contour = max(contours, key=cv2.contourArea)
+            area = cv2.contourArea(largest_contour)
+            perimeter = cv2.arcLength(largest_contour, True)
+            features.append(area)
+            features.append(perimeter)
+        else:
+            features.extend([0, 0])
+        
+        return np.array(features)
+    
+    def compare_features(self, query_features, 
+                        database_image_path, predictor):
+        """比较特征相似度"""
+        try:
+            db_features = self.extract_features(database_image_path, predictor)
+            
+            if db_features is None:
+                return 0.0
+            
+            if query_features.shape != db_features.shape:
+                return 0.0
+            
+            return self._compute_similarity(query_features, db_features)
+            
+        except Exception as e:
+            print(f"比较特征失败: {e}")
+            return 0.0
 
 
 class ImageProcessor:
     """图像处理器"""
     
-    def __init__(self, config: Dict[str, Any]):
+    def __init__(self, config):
         self.config = config
         self.predictor = None
         self.model_loaded = False
+        self.identity_recognizer = PalmIdentityRecognizer()
         
-        # 默认模型路径
         self.model_paths = {
-            'unet': 'checkpoints/checkpoint_epoch_50.pth',
-            'resunet': 'checkpoints/checkpoint_epoch_50.pth'
+            'unet': str(BASE_DIR / 'checkpoints' / 'checkpoint_epoch_50.pth'),
+            'resunet': str(BASE_DIR / 'checkpoints' / 'checkpoint_epoch_50.pth')
         }
     
-    def load_model(self) -> bool:
+    def load_model(self):
         """加载模型"""
         if not MODEL_AVAILABLE:
             return False
@@ -74,7 +319,7 @@ class ImageProcessor:
                         model_path = unet_path
                     else:
                         # 尝试其他可能的位置
-                        alt_path = Path("checkpoints") / "best_model.pth"
+                        alt_path = BASE_DIR / "checkpoints" / "best_model.pth"
                         if alt_path.exists():
                             model_path = str(alt_path)
                         else:
@@ -82,7 +327,7 @@ class ImageProcessor:
                             return False
                 else:
                     # U-Net模型不存在，尝试其他位置
-                    alt_path = Path("checkpoints") / "best_model.pth"
+                    alt_path = BASE_DIR / "checkpoints" / "best_model.pth"
                     if alt_path.exists():
                         model_path = str(alt_path)
                     else:
@@ -92,295 +337,74 @@ class ImageProcessor:
             device = 'cuda' if self.config.get('use_gpu', True) else 'cpu'
             self.predictor = PalmLinePredictor(model_path, device)
             self.model_loaded = True
+            print(f"模型加载成功: {model_path}")
             return True
             
         except Exception as e:
-            print(f"加载模型失败: {e}")
+            print(f"模型加载失败: {e}")
             return False
     
-    def process_image(self, image_path: str) -> ProcessResult:
-        """处理单张图像"""
-        start_time = time.time()
-        
-        try:
-            # 检查文件
-            if not os.path.exists(image_path):
-                error_msg = f"图片文件不存在: {image_path}"
-                print(error_msg)
+    def process_image(self, image_path):
+        """处理单张图片"""
+        if not self.model_loaded:
+            if not self.load_model():
                 return ProcessResult(
                     success=False,
-                    processing_time=time.time() - start_time,
-                    error_message=error_msg,
-                    suggestions=["请检查文件路径是否正确", "确保文件没有被移动或删除"]
+                    error_message="模型加载失败，请检查模型文件是否存在"
                 )
+        
+        try:
+            start_time = time.time()
             
-            # 加载模型（如果尚未加载）
-            if not self.model_loaded:
-                if not self.load_model():
-                    return ProcessResult(
-                        success=False,
-                        processing_time=time.time() - start_time,
-                        error_message="模型加载失败",
-                        suggestions=["请确保模型文件存在", "运行训练脚本生成模型"]
-                    )
+            results = self.predictor.predict_single_image(image_path)
             
-            # 读取图像
-            print(f"尝试读取图片: {image_path}")
-            image = cv2.imread(image_path)
-            if image is None:
-                # 尝试使用numpy读取
-                try:
-                    from PIL import Image
-                    pil_image = Image.open(image_path)
-                    image = cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
-                    print("使用PIL成功读取图片")
-                except Exception as e:
-                    error_msg = f"无法读取图片: {image_path}, 错误: {e}"
-                    print(error_msg)
-                    return ProcessResult(
-                        success=False,
-                        processing_time=time.time() - start_time,
-                        error_message=error_msg,
-                        suggestions=["请检查图片格式是否支持", "尝试使用其他图片", "确保文件路径正确"]
-                    )
+            lines_data = self._analyze_lines(results)
             
-            original_size = image.shape[:2]
+            total_confidence = self.calculate_total_confidence(lines_data)
             
-            # 预处理图像
-            processed_image = self.preprocess_image(image)
+            subject_id, identity_confidence = self.identity_recognizer.identify(image_path, self.predictor)
             
-            # 查找对应的标注答案（用于评估）
-            mask_path = self.find_mask_path(image_path)
+            payment_info = None
+            if subject_id != "未知" and identity_confidence >= 0.7:
+                payment_info = self.process_payment(subject_id)
             
-            # 使用预测器进行预测
-            print(f"开始预测: {image_path}")
-            results = self.predictor.predict_single_image(image_path, mask_path)
-            print(f"预测完成，结果键: {results.keys()}")
+            overlay_image = results.get('overlay')
+            if overlay_image is None:
+                overlay_image = self._create_overlay(results, lines_data)
             
-            # 计算处理时间
             processing_time = time.time() - start_time
-            print(f"处理时间: {processing_time:.2f}秒")
+            print(f"图像处理完成，耗时: {processing_time:.2f}秒")
             
-            # 准备结果
-            confidences = self.calculate_confidences(results)
-            print(f"置信度: {confidences}")
-            
-            suggestions = self.generate_suggestions(results, confidences)
-            
-            # 提取线条数据
-            lines_data = self.extract_lines_data(results)
-            
-            # 将 overlay 从 BGR 转换为 RGB，以便正确显示
-            overlay = results.get('overlay')
-            if overlay is not None:
-                overlay = cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB)
+            confidences = {
+                'total': total_confidence,
+                'identity': identity_confidence
+            }
             
             return ProcessResult(
                 success=True,
-                overlay_image=overlay,
+                overlay_image=overlay_image,
+                lines_data=lines_data,
                 confidences=confidences,
-                processing_time=processing_time,
-                suggestions=suggestions,
-                image_size=original_size,
-                lines_data=lines_data
+                subject_id=subject_id,
+                payment_info=payment_info,
+                result_data=results
             )
             
         except Exception as e:
-            processing_time = time.time() - start_time
+            print(f"图像处理失败: {e}")
+            import traceback
+            traceback.print_exc()
             return ProcessResult(
                 success=False,
-                processing_time=processing_time,
-                error_message=str(e),
-                suggestions=self.get_error_suggestions(e)
+                error_message=f"处理失败: {str(e)}"
             )
     
-    def preprocess_image(self, image: np.ndarray) -> np.ndarray:
-        """预处理图像"""
-        # 处理EXIF方向
-        image = self.fix_image_orientation(image)
-        
-        # 如果启用增强
-        if self.config.get('enhance_image', True):
-            image = self.enhance_image(image)
-        
-        return image
-    
-    def fix_image_orientation(self, image: np.ndarray) -> np.ndarray:
-        """修正图像方向（简化的EXIF处理）"""
-        # 这里可以添加更完善的EXIF处理
-        # 目前只处理简单的旋转
-        height, width = image.shape[:2]
-        if width > height:
-            # 可能是横向图片，旋转为纵向
-            image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
-        
-        return image
-    
-    def enhance_image(self, image: np.ndarray) -> np.ndarray:
-        """增强图像对比度"""
-        # 转换为YUV颜色空间
-        yuv = cv2.cvtColor(image, cv2.COLOR_BGR2YUV)
-        
-        # 对亮度通道进行CLAHE
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        yuv[:,:,0] = clahe.apply(yuv[:,:,0])
-        
-        # 转换回BGR
-        enhanced = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR)
-        
-        # 轻微锐化
-        kernel = np.array([[-1, -1, -1],
-                          [-1, 9, -1],
-                          [-1, -1, -1]])
-        enhanced = cv2.filter2D(enhanced, -1, kernel)
-        
-        return enhanced
-    
-    def find_mask_path(self, image_path: str) -> Optional[str]:
-        """查找对应的标注答案路径"""
-        image_path = Path(image_path)
-        
-        # 尝试在常见的标注目录中查找
-        possible_dirs = [
-            Path("PLSU") / "Mask",
-            Path("mask"),
-            Path("masks"),
-            image_path.parent / "Mask"
-        ]
-        
-        possible_names = [
-            image_path.stem + '.png',
-            image_path.stem + '.jpg',
-            image_path.name.replace('.jpg', '.png').replace('.jpeg', '.png'),
-        ]
-        
-        for mask_dir in possible_dirs:
-            if mask_dir.exists():
-                for mask_name in possible_names:
-                    mask_path = mask_dir / mask_name
-                    if mask_path.exists():
-                        return str(mask_path)
-        
-        return None
-    
-    def calculate_confidences(self, results: Dict) -> Dict[str, float]:
-        """计算置信度"""
-        confidences = {}
-        
-        # 基于掌纹面积与手掌面积的比值计算置信度
-        total_confidence = self.calculate_area_ratio_confidence(results)
-        
-        # 只输出总置信度
-        total_confidence = min(max(total_confidence, 0), 1)  # 限制在0-1之间
-        confidences['total'] = round(total_confidence, 2)
-        
-        return confidences
-    
-    def calculate_continuity(self, mask: np.ndarray) -> float:
-        """计算掩码的连续性"""
-        if mask is None or mask.sum() == 0:
-            return 0.0
-        
-        # 找到轮廓
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        
-        if not contours:
-            return 0.0
-        
-        # 计算最大轮廓的连续性
-        max_contour = max(contours, key=cv2.contourArea)
-        perimeter = cv2.arcLength(max_contour, True)
-        
-        if perimeter == 0:
-            return 0.0
-        
-        # 面积与周长的比值可以反映连续性
-        area = cv2.contourArea(max_contour)
-        continuity = 4 * np.pi * area / (perimeter * perimeter) if perimeter > 0 else 0
-        
-        return min(max(continuity, 0), 1)
-    
-    def calculate_area_ratio_confidence(self, results: Dict) -> float:
-        """根据掌纹面积与手掌面积的比值计算置信度"""
-        # 获取预测掩码
-        pred_mask = results.get('full_prediction')
-        if pred_mask is None:
-            return 0.3  # 默认较低置信度
-        
-        # 二值化掩码
-        _, binary_mask = cv2.threshold(pred_mask, 127, 255, cv2.THRESH_BINARY)
-        
-        # 计算掌纹面积（掩码中白色像素的数量）
-        palm_line_area = cv2.countNonZero(binary_mask)
-        
-        # 计算手掌面积（通过寻找手掌轮廓）
-        hand_area = self.calculate_hand_area(binary_mask)
-        
-        if hand_area == 0:
-            return 0.2  # 如果无法计算手掌面积，返回较低置信度
-        
-        # 计算比值
-        area_ratio = palm_line_area / hand_area
-        
-        # 基于比值计算置信度
-        # 理想的比值范围是0.1-0.3，在此范围内置信度较高
-        if 0.1 <= area_ratio <= 0.3:
-            # 在理想范围内，置信度随比值增加而增加
-            confidence = 0.7 + (area_ratio - 0.1) * 1.5
-        elif area_ratio < 0.1:
-            # 比值过小，置信度较低
-            confidence = area_ratio * 7
-        else:
-            # 比值过大，可能是噪声
-            confidence = 1.0 - (area_ratio - 0.3) * 1.5
-        
-        return confidence
-    
-    def calculate_hand_area(self, binary_mask: np.ndarray) -> int:
-        """计算手掌面积"""
-        # 对掩码进行形态学操作，填充小洞
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        closed_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_CLOSE, kernel)
-        
-        # 寻找轮廓
-        contours, _ = cv2.findContours(closed_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        
-        if not contours:
-            return 0
-        
-        # 找到最大的轮廓作为手掌
-        max_contour = max(contours, key=cv2.contourArea)
-        
-        # 计算轮廓的边界矩形面积作为手掌面积
-        x, y, w, h = cv2.boundingRect(max_contour)
-        hand_area = w * h
-        
-        return hand_area
-    
-    def generate_suggestions(self, results: Dict, confidences: Dict) -> List[str]:
-        """生成建议"""
-        suggestions = []
-        confidence_threshold = self.config.get('confidence_threshold', 0.3)
-        
-        # 检查总置信度
-        total_confidence = confidences.get('total', 0)
-        if total_confidence < confidence_threshold:
-            suggestions.append("掌纹识别置信度较低，建议重新拍摄")
-        else:
-            suggestions.append("识别成功，掌纹清晰")
-        
-        # 通用建议
-        suggestions.append("保持手掌稳定，避免模糊")
-        suggestions.append("确保光照均匀，避免阴影")
-        
-        return suggestions
-    
-    def extract_lines_data(self, results: Dict) -> List[Dict]:
-        """提取线条数据，智能计算缺失线条"""
+    def _analyze_lines(self, results):
+        """分析掌纹线"""
         lines_info = {
-            'heart': {'name': '感情线', 'confidence': 0, 'points': 0, 'note': '-'},
-            'head': {'name': '智慧线', 'confidence': 0, 'points': 0, 'note': '-'},
-            'life': {'name': '生命线', 'confidence': 0, 'points': 0, 'note': '-'}
+            'heart': {'confidence': 0, 'points': 0, 'length': 0, 'note': ''},
+            'head': {'confidence': 0, 'points': 0, 'length': 0, 'note': ''},
+            'life': {'confidence': 0, 'points': 0, 'length': 0, 'note': ''}
         }
         
         pred_mask = results.get('full_prediction')
@@ -447,7 +471,7 @@ class ImageProcessor:
         
         return lines_data
     
-    def get_error_suggestions(self, error: Exception) -> List[str]:
+    def get_error_suggestions(self, error):
         """根据错误类型生成建议"""
         error_msg = str(error).lower()
         
@@ -476,3 +500,85 @@ class ImageProcessor:
                 "调整光照条件，避免过暗或过亮",
                 "联系技术支持"
             ]
+    
+    def process_payment(self, username):
+        """处理支付"""
+        try:
+            from apps.database_service import DatabaseService
+            
+            db = DatabaseService()
+            if db.connect():
+                user = db.get_user(username)
+                if user:
+                    is_member = bool(user['is_member'])
+                    success, message, result = db.process_payment(
+                        username,
+                        10.0,
+                        is_member=user['is_member']
+                    )
+                    
+                    if success:
+                        return {
+                            'success': True,
+                            'message': message,
+                            'transaction': result['transaction'],
+                            'new_balance': result['new_balance'],
+                            'new_points': result['new_points'],
+                            'discount_amount': result['discount_amount'],
+                            'points_earned': result['points_earned'],
+                            'is_member': result.get('is_member', False)
+                        }
+                    else:
+                        return {
+                            'success': False,
+                            'message': message,
+                            'required': 10.0 if not is_member else 8.0,
+                            'balance': float(user['balance'])
+                        }
+                else:
+                    return {'success': False, 'message': '用户不存在', 'required': 10.0, 'balance': 0}
+            else:
+                return {'success': False, 'message': '数据库连接失败', 'required': 10.0, 'balance': 0}
+        except Exception as e:
+            print(f"支付处理失败: {e}")
+            return {'success': False, 'message': f'支付错误: {str(e)}', 'required': 10.0, 'balance': 0}
+    
+    def calculate_area_ratio_confidence(self, results):
+        """基于手掌面积比例计算置信度"""
+        try:
+            pred_mask = results.get('full_prediction')
+            if pred_mask is None:
+                return 0.3
+            
+            palm_area = np.sum(pred_mask > 127)
+            total_area = pred_mask.size
+            ratio = palm_area / total_area
+            
+            if ratio > 0.5:
+                return 0.9
+            elif ratio > 0.3:
+                return 0.7
+            elif ratio > 0.15:
+                return 0.5
+            else:
+                return 0.3
+        except:
+            return 0.3
+    
+    def calculate_total_confidence(self, lines_data):
+        """计算总置信度"""
+        if not lines_data:
+            return 0.3
+        
+        avg_conf = np.mean([line['confidence'] for line in lines_data])
+        return max(0.3, min(1.0, avg_conf))
+    
+    def _create_overlay(self, results, lines_data):
+        """创建叠加图像"""
+        pred_mask = results.get('full_prediction')
+        if pred_mask is None:
+            return None
+        
+        overlay = cv2.cvtColor(pred_mask, cv2.COLOR_GRAY2RGB)
+        
+        return overlay

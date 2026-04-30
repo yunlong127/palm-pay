@@ -1,46 +1,43 @@
 #!/usr/bin/env python3
 """
-手掌掌纹识别系统 - 桌面应用启动脚本
+掌纹身份识别系统 - 桌面应用启动脚本
 """
 
 import sys
 import os
 from pathlib import Path
 
-# 添加项目根目录到路径
 project_root = Path(__file__).parent
 sys.path.append(str(project_root))
 
-# 检查依赖
 def check_dependencies():
     """检查依赖"""
     try:
         from PyQt5.QtWidgets import QApplication
-        print("✓ PyQt5 已安装")
+        print("PyQt5 已安装")
     except ImportError:
-        print("✗ PyQt5 未安装，请运行: pip install -r requirements_gui.txt")
+        print("PyQt5 未安装，请运行: pip install -r requirements_gui.txt")
         return False
     
     try:
         import cv2
-        print("✓ OpenCV 已安装")
+        print("OpenCV 已安装")
     except ImportError:
-        print("✗ OpenCV 未安装")
+        print("OpenCV 未安装")
         return False
     
-    # 检查模型文件
     model_path = Path("checkpoints/checkpoint_epoch_50.pth")
     if model_path.exists():
-        print(f"✓ 模型文件存在: {model_path}")
+        print(f"模型文件存在: {model_path}")
     else:
-        print(f"⚠ 模型文件不存在: {model_path}")
+        print(f"模型文件不存在: {model_path}")
     
     return True
 
 
 def main():
     """主函数"""
-    print("手掌掌纹识别系统 - 桌面应用")
+    print("掌纹身份识别系统 - 桌面应用")
     print("=" * 50)
     
     if not check_dependencies():
